@@ -1,0 +1,29 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-rootless:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Theos
+        run: |
+          brew install ldid
+          git clone --recursive https://github.com/theos/theos.git "$HOME/theos"
+          git clone https://github.com/theos/sdks.git /tmp/theos-sdks
+          mkdir -p "$HOME/theos/sdks"
+          cp -r /tmp/theos-sdks/iPhoneOS*.sdk "$HOME/theos/sdks/"
+
+      - name: Build rootless package (unobfuscated)
+        run: WCD_OBFUSCATE=0 WCD_THEOS="$HOME/theos" ./scripts/build-local.sh rootless
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WCDuoStyle-rootless
+          path: dist/**/*.deb
+          if-no-files-found: error
