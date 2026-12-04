@@ -11,6 +11,60 @@ static inline BOOL WCDIsBelowIOS26(void) {
     return NSProcessInfo.processInfo.operatingSystemVersion.majorVersion < 26;
 }
 
+#pragma mark - Preferences & Version Gate
+
+static NSString *const WCDVersionString = @"1.3.1";
+static NSString *const WCDPrefsAppID = @"im.mjh.wcduostyle";
+// Newest WeChat version this build was verified against. On newer versions
+// the tweak falls back to conservative mode (see WCDConservativeMode).
+static NSString *const WCDVerifiedWeChatVersion = @"8.0.81";
+
+static BOOL WCDPrefBool(NSString *key, BOOL fallback) {
+    id value = CFBridgingRelease(CFPreferencesCopyAppValue((__bridge CFStringRef)key,
+                                                             (__bridge CFStringRef)WCDPrefsAppID));
+    if ([value respondsToSelector:@selector(boolValue)]) return [value boolValue];
+    return fallback;
+}
+
+static void WCDSetPrefBool(NSString *key, BOOL value) {
+    CFPreferencesSetAppValue((__bridge CFStringRef)key,
+                             (__bridge CFPropertyListRef)@(value),
+                             (__bridge CFStringRef)WCDPrefsAppID);
+    CFPreferencesAppSynchronize((__bridge CFStringRef)WCDPrefsAppID);
+}
+
+static BOOL WCDVersionGreaterThan(NSString *version, NSString *baseline) {
+    NSArray<NSString *> *a = [version componentsSeparatedByString:@"."];
+    NSArray<NSString *> *b = [baseline componentsSeparatedByString:@"."];
+    NSUInteger count = MAX(a.count, b.count);
+    for (NSUInteger i = 0; i < count; i++) {
+        NSInteger av = i < a.count ? a[i].integerValue : 0;
+        NSInteger bv = i < b.count ? b[i].integerValue : 0;
+        if (av != bv) return av > bv;
+    }
+    return NO;
+}
+
+// Conservative mode runs on WeChat versions newer than the verified
+// baseline (or when the version cannot be read): signature-verified hooks
+// still install, but layout heuristics that depend on exact geometry
+// (third-party input-button rearrangement) stay off until re-verified.
+static BOOL WCDConservativeMode(void) {
+    static BOOL conservative;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSString *version = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+        conservative = !version.length || WCDVersionGreaterThan(version, WCDVerifiedWeChatVersion);
+        NSLog(@"[WCDuoStyle] WeChat %@ mode=%@", version ?: @"unknown",
+              conservative ? @"conservative" : @"full");
+    });
+    return conservative;
+}
+
+static BOOL WCDInputButtonAdjustEnabled(void) {
+    return !WCDConservativeMode() && WCDPrefBool(@"inputButtonAdjust", YES);
+}
+
 // Visual switches
 static IMP WCDOriginalLiquidGlassEnabled;
 static IMP WCDOriginalLiquidGlassStateEnabled;
@@ -117,7 +171,27 @@ static IMP WCDOriginalTranslucent, WCDOriginalPageStatus;
 - (void)updateGlassAppearance;
 @end
 
-@implementation WCDFauxGlassView
+@implementation WCDFauxGlassView {
+    CGRect _cachedBounds;
+    CGFloat _cachedRadius;
+    BOOL _cachedDark;
+    BOOL _cachedReduceTransparency;
+    BOOL _appearanceValid;
+}
+
+- (UIBlurEffect *)wcd_blurEffectForReduceTransparency:(BOOL)reduce {
+    return [UIBlurEffect effectWithStyle:reduce ? UIBlurEffectStyleSystemMaterial
+                                                : UIBlurEffectStyleSystemUltraThinMaterial];
+}
+
+- (UIColor *)wcd_tintColorForReduceTransparency:(BOOL)reduce {
+    return [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
+        if (tc.userInterfaceStyle == UIUserInterfaceStyleDark) {
+            return [UIColor colorWithWhite:0.18 alpha:reduce ? 0.88 : 0.34];
+        }
+        return [UIColor colorWithWhite:1.0 alpha:reduce ? 0.88 : 0.46];
+    }];
+}
 
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
@@ -141,8 +215,9 @@ static IMP WCDOriginalTranslucent, WCDOriginalPageStatus;
                 }
             }
         }
+        BOOL reduceTransparency = UIAccessibilityIsReduceTransparencyEnabled();
         if (!effect) {
-            effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial];
+            effect = [self wcd_blurEffectForReduceTransparency:reduceTransparency];
         }
 
         _blurView = [[UIVisualEffectView alloc] initWithEffect:effect];
@@ -154,12 +229,7 @@ static IMP WCDOriginalTranslucent, WCDOriginalPageStatus;
         if (!_usesNativeGlassEffect) {
             _tintOverlay = [[UIView alloc] initWithFrame:CGRectZero];
             _tintOverlay.userInteractionEnabled = NO;
-            _tintOverlay.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
-                if (tc.userInterfaceStyle == UIUserInterfaceStyleDark) {
-                    return [UIColor colorWithWhite:0.18 alpha:0.34];
-                }
-                return [UIColor colorWithWhite:1.0 alpha:0.46];
-            }];
+            _tintOverlay.backgroundColor = [self wcd_tintColorForReduceTransparency:reduceTransparency];
             [_blurView.contentView addSubview:_tintOverlay];
 
             _borderLayer = [CAShapeLayer layer];
@@ -203,13 +273,17 @@ static IMP WCDOriginalTranslucent, WCDOriginalPageStatus;
     if (!_usesNativeGlassEffect) {
         _tintOverlay.frame = _blurView.bounds;
 
-        UIBezierPath *path = [UIBezierPath bezierPathWithRoundedRect:CGRectInset(bounds, 0.25, 0.25)
-                                                        cornerRadius:radius];
-        _borderLayer.frame = bounds;
-        _borderLayer.path = path.CGPath;
-        _borderLayer.lineWidth = 1.0 / MAX(UIScreen.mainScreen.scale, 2.0);
+        if (!CGRectEqualToRect(bounds, _cachedBounds) || radius != _cachedRadius) {
+            _cachedBounds = bounds;
+            _cachedRadius = radius;
+            UIBezierPath *path = [UIBezierPath bezierPathWithRoundedRect:CGRectInset(bounds, 0.25, 0.25)
+                                                            cornerRadius:radius];
+            _borderLayer.frame = bounds;
+            _borderLayer.path = path.CGPath;
+            _borderLayer.lineWidth = 1.0 / MAX(UIScreen.mainScreen.scale, 2.0);
 
-        self.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:bounds cornerRadius:radius].CGPath;
+            self.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:bounds cornerRadius:radius].CGPath;
+        }
     }
     [self updateGlassAppearance];
 }
@@ -220,8 +294,19 @@ static IMP WCDOriginalTranslucent, WCDOriginalPageStatus;
 }
 
 - (void)updateGlassAppearance {
+    // Native UIGlassEffect follows the system's accessibility settings itself.
     if (_usesNativeGlassEffect) return;
     BOOL isDark = (self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark);
+    BOOL reduce = UIAccessibilityIsReduceTransparencyEnabled();
+    if (_appearanceValid && isDark == _cachedDark && reduce == _cachedReduceTransparency) return;
+    BOOL reduceChanged = _appearanceValid && reduce != _cachedReduceTransparency;
+    _cachedDark = isDark;
+    _cachedReduceTransparency = reduce;
+    _appearanceValid = YES;
+    if (reduceChanged) {
+        _blurView.effect = [self wcd_blurEffectForReduceTransparency:reduce];
+        _tintOverlay.backgroundColor = [self wcd_tintColorForReduceTransparency:reduce];
+    }
     _borderLayer.strokeColor = isDark
         ? [UIColor colorWithWhite:1.0 alpha:0.20].CGColor
         : [UIColor colorWithWhite:1.0 alpha:0.82].CGColor;
@@ -594,7 +679,7 @@ static void WCDEnhanceTabBar(UITabBar *tabBar) {
                     lf.origin.x = 0.0;
                     lf.size.width = slotW;
                     if (!CGRectEqualToRect(child.frame, lf)) child.frame = lf;
-                } else if ([cCls containsString:@"ImageView"] && ![cCls containsString:@"Badge"]) {
+                } else if ([child isKindOfClass:UIImageView.class] && ![cCls containsString:@"Badge"]) {
                     CGRect imf = child.frame;
                     imf.origin.x = floor((slotW - imf.size.width) * 0.5);
                     if (!CGRectEqualToRect(child.frame, imf)) child.frame = imf;
@@ -721,6 +806,7 @@ static BOOL WCDIsThirdPartyInputButton(UIView *sub, CGSize size) {
 }
 
 static void WCDAdjustThirdPartyInputButtons(UIView *inputBar) {
+    if (!WCDInputButtonAdjustEnabled()) return;
     if (!inputBar || inputBar.hidden || WCDAdjustingInputButtons) return;
     CGRect barBounds = inputBar.bounds;
     if (barBounds.size.width < 220.0 || barBounds.size.height < 36.0) return;
@@ -804,7 +890,7 @@ static void WCDAdjustThirdPartyInputButtons(UIView *inputBar) {
 }
 
 static void WCDHookUIButtonSetFrame(id self, SEL selector, CGRect frame) {
-    if (!WCDAdjustingInputButtons && WCDInputToolViewBarClass && [(id)self class] == UIButton.class) {
+    if (WCDInputButtonAdjustEnabled() && !WCDAdjustingInputButtons && WCDInputToolViewBarClass && [(id)self class] == UIButton.class) {
         UIView *btn = (UIView *)self;
         UIView *sv = btn.superview;
         if (sv && [sv isKindOfClass:WCDInputToolViewBarClass] &&
@@ -851,7 +937,7 @@ static void WCDHookNativeGlassLayout(id self, SEL selector) {
 }
 
 static void WCDHookDictationSetFrame(id self, SEL selector, CGRect frame) {
-    if (!WCDAdjustingInputButtons && !CGRectIsEmpty(frame)) {
+    if (WCDInputButtonAdjustEnabled() && !WCDAdjustingInputButtons && !CGRectIsEmpty(frame)) {
         UIView *mic = (UIView *)self;
         UIView *inputBar = WCDContainingInputToolBar(mic);
         if (inputBar && !inputBar.hidden && inputBar.bounds.size.width >= 220.0) {
@@ -1453,6 +1539,87 @@ static void WCDInvalidateLayout(UIViewController *controller) {
     if (controller.presentedViewController) WCDInvalidateLayout(controller.presentedViewController);
 }
 
+#pragma mark - Settings
+
+@interface WCDSettingsViewController : UIViewController <UITableViewDataSource, UITableViewDelegate>
+@property (nonatomic, strong) UITableView *tableView;
+@end
+
+@implementation WCDSettingsViewController
+
+- (NSArray<NSDictionary<NSString *, NSString *> *> *)wcd_rows {
+    return @[
+        @{@"key": @"enabled", @"title": @"总开关", @"detail": @"关闭后需重启微信生效"},
+        @{@"key": @"inputButtonAdjust", @"title": @"输入栏按钮排位", @"detail": @"整理其他插件注入的输入栏按钮"},
+        @{@"key": @"largeNavItem", @"title": @"大导航按钮", @"detail": @"需重启微信生效"},
+    ];
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"WCDuoStyle";
+    self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
+    _tableView = [[UITableView alloc] initWithFrame:self.view.bounds style:UITableViewStyleInsetGrouped];
+    _tableView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    _tableView.dataSource = self;
+    _tableView.delegate = self;
+    [self.view addSubview:_tableView];
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return (NSInteger)[self wcd_rows].count;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"WCDCell"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"WCDCell"];
+    }
+    NSDictionary<NSString *, NSString *> *row = [self wcd_rows][(NSUInteger)indexPath.row];
+    cell.textLabel.text = row[@"title"];
+    cell.detailTextLabel.text = row[@"detail"];
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    UISwitch *toggle = [[UISwitch alloc] init];
+    toggle.tag = indexPath.row;
+    toggle.on = WCDPrefBool(row[@"key"], YES);
+    [toggle addTarget:self action:@selector(wcd_toggleChanged:) forControlEvents:UIControlEventValueChanged];
+    cell.accessoryView = toggle;
+    return cell;
+}
+
+- (void)wcd_toggleChanged:(UISwitch *)sender {
+    NSDictionary<NSString *, NSString *> *row = [self wcd_rows][(NSUInteger)sender.tag];
+    WCDSetPrefBool(row[@"key"], sender.isOn);
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    return [NSString stringWithFormat:@"WCDuoStyle %@（基于 5hux1n 开源版）", WCDVersionString];
+}
+
+@end
+
+// Register the settings page with the plugin collection (老猫 WCPluginsMgr)
+// when present. Registration uses the collection's documented pattern: an
+// instance method on the shared manager, controller passed as class name.
+static void WCDRegisterSettingsOnce(void) {
+    static BOOL registered;
+    if (registered) return;
+    Class managerClass = NSClassFromString(@"WCPluginsMgr");
+    if (!managerClass) return;
+    SEL sharedSel = sel_registerName("sharedInstance");
+    SEL registerSel = sel_registerName("registerControllerWithTitle:version:controller:");
+    if (![managerClass respondsToSelector:sharedSel]) return;
+    id manager = ((id (*)(id, SEL))objc_msgSend)(managerClass, sharedSel);
+    if (!manager || ![manager respondsToSelector:registerSel]) return;
+    @try {
+        ((void (*)(id, SEL, id, id, id))objc_msgSend)(manager, registerSel,
+                                                      @"WCDuoStyle", WCDVersionString,
+                                                      @"WCDSettingsViewController");
+        registered = YES;
+    } @catch (__unused NSException *exception) {
+    }
+}
+
 #pragma mark - Hook Installation
 
 static unsigned WCDInstallVisualSwitchHooks(void) {
@@ -1463,9 +1630,11 @@ static unsigned WCDInstallVisualSwitchHooks(void) {
         installed += WCDInstallMethod(uiConfigMeta, sel_registerName("isLiquidGlassRedesignEnabled"),
                                       (IMP)WCDHookReturnYES, &WCDOriginalLiquidGlassEnabled,
                                       @encode(BOOL), 2, NULL);
-        installed += WCDInstallMethod(uiConfigMeta, sel_registerName("isLargeNavigationItem"),
-                                      (IMP)WCDHookReturnYES, &WCDOriginalLargeNavigationItem,
-                                      @encode(BOOL), 2, NULL);
+        if (WCDPrefBool(@"largeNavItem", YES)) {
+            installed += WCDInstallMethod(uiConfigMeta, sel_registerName("isLargeNavigationItem"),
+                                          (IMP)WCDHookReturnYES, &WCDOriginalLargeNavigationItem,
+                                          @encode(BOOL), 2, NULL);
+        }
         if (!WCDIsBelowIOS26()) {
             installed += WCDInstallMethod(uiConfigMeta, sel_registerName("isCustomTabBarEnabled"),
                                           (IMP)WCDHookReturnYES, &WCDOriginalCustomTabBarEnabled,
@@ -1501,7 +1670,7 @@ static unsigned WCDInstallSoftEdgeHooks(void) {
     WCDBackdropLayerSelector = sel_registerName("backdropLayer");
     installed += WCDInstallMethod(WCDSoftEdgeViewClass, @selector(initWithFrame:),
                                   (IMP)WCDHookSoftEdgeInitWithFrame, &WCDOriginalSoftEdgeInit,
-                                  @encode(id), 3, @encode(CGRect));
+                                  @encode(id), 3, (const char *[]){@encode(CGRect)});
     installed += WCDInstallMethod(WCDSoftEdgeViewClass, @selector(layoutSubviews),
                                   (IMP)WCDHookSoftEdgeLayoutSubviews, &WCDOriginalSoftEdgeLayout,
                                   @encode(void), 2, NULL);
@@ -1522,7 +1691,7 @@ static unsigned WCDInstallLowIOSGlassHooks(void) {
                                       @encode(CGSize), 2, NULL);
         installed += WCDInstallMethod(WCDBarItemCustomViewClass, @selector(sizeThatFits:),
                                       (IMP)WCDHookBarItemSizeThatFits, &WCDOriginalBarItemSizeThatFits,
-                                      @encode(CGSize), 3, @encode(CGSize));
+                                      @encode(CGSize), 3, (const char *[]){@encode(CGSize)});
         installed += WCDInstallMethod(WCDBarItemCustomViewClass, @selector(layoutSubviews),
                                       (IMP)WCDHookBarItemLayoutSubviews, &WCDOriginalBarItemLayout,
                                       @encode(void), 2, NULL);
@@ -1546,22 +1715,22 @@ static unsigned WCDInstallLowIOSGlassHooks(void) {
                                       @encode(void), 2, NULL);
         installed += WCDInstallMethod(WCDInputToolViewBarClass, @selector(addSubview:),
                                       (IMP)WCDHookInputToolBarAddSubview, &WCDOriginalInputToolBarAddSubview,
-                                      @encode(void), 3, @encode(id));
+                                      @encode(void), 3, (const char *[]){@encode(id)});
         installed += WCDInstallMethod(UIButton.class, @selector(setFrame:),
                                       (IMP)WCDHookUIButtonSetFrame, &WCDOriginalUIButtonSetFrame,
-                                      @encode(void), 3, @encode(CGRect));
+                                      @encode(void), 3, (const char *[]){@encode(CGRect)});
     }
     WCDInputToolViewClass = NSClassFromString(@"MMInputToolView");
     if (WCDInputToolViewClass) {
         installed += WCDInstallMethod(WCDInputToolViewClass, sel_registerName("growTextView:layoutDictationIconView:"),
                                       (IMP)WCDHookLayoutDictationIcon, &WCDOriginalLayoutDictationIcon,
-                                      @encode(void), 4, NULL);
+                                      @encode(void), 4, (const char *[]){@encode(id), @encode(id)});
     }
     WCDDictationIconClass = NSClassFromString(@"MMGrowDictationIconView");
     if (WCDDictationIconClass) {
         installed += WCDInstallMethod(WCDDictationIconClass, @selector(setFrame:),
                                       (IMP)WCDHookDictationSetFrame, &WCDOriginalDictationSetFrame,
-                                      @encode(void), 3, @encode(CGRect));
+                                      @encode(void), 3, (const char *[]){@encode(CGRect)});
     }
     WCDSearchBarClass = NSClassFromString(@"WCSearchBar");
     if (WCDSearchBarClass) {
@@ -1596,13 +1765,13 @@ static unsigned WCDInstallLowIOSGlassHooks(void) {
                                   @encode(BOOL), 2, NULL);
     installed += WCDInstallMethod(WCDSearchBarClass, sel_registerName("setLeftBarButtonItem:"),
                                   (IMP)WCDHookSearchLeftItem, &WCDOriginalSearchLeftItem,
-                                  @encode(void), 3, @encode(id));
+                                  @encode(void), 3, (const char *[]){@encode(id)});
     installed += WCDInstallMethod(NSClassFromString(@"WCSearchViewController"), @selector(viewDidLayoutSubviews),
                                   (IMP)WCDHookSearchScreenLayout, &WCDOriginalSearchScreenLayout,
                                   @encode(void), 2, NULL);
     installed += WCDInstallMethod(NSClassFromString(@"VerticalWebSearch"), sel_registerName("associateSearchBarWith:"),
                                   (IMP)WCDHookBrandSearchHeader, &WCDOriginalBrandSearchHeader,
-                                  @encode(id), 3, @encode(id));
+                                  @encode(id), 3, (const char *[]){@encode(id)});
     installed += WCDInstallMethod(WCDSearchBarClass, sel_registerName("searchBoxGlassProgressValue"),
                                   (IMP)WCDHookSearchBackdropProgress, &WCDOriginalSearchBackdropProgress,
                                   @encode(CGFloat), 2, NULL);
@@ -1614,7 +1783,7 @@ static unsigned WCDInstallLowIOSGlassHooks(void) {
                                   @encode(id), 2, NULL);
     installed += WCDInstallMethod(UIView.class, @selector(forwardingTargetForSelector:),
                                   (IMP)WCDHookUIViewForwardingTarget, &WCDOriginalUIViewForwardingTarget,
-                                  @encode(id), 3, @encode(SEL));
+                                  @encode(id), 3, (const char *[]){@encode(SEL)});
 
     if (!WCDIsBelowIOS26()) {
         installed += WCDInstallMethod(NSClassFromString(@"WCGlassEffectView"), @selector(layoutSubviews),
@@ -1625,46 +1794,24 @@ static unsigned WCDInstallLowIOSGlassHooks(void) {
 
     Class sidebarHelper = object_getClass(NSClassFromString(@"ChatBotTransitionAnimatorHelper"));
     SEL snapshot = sel_registerName("buildFakeSnapshotImageWithContent:navBarSnapshot:navBarFrame:tabBarSnapshot:pageWidth:pageHeight:");
-    Method snapshotMethod = class_getInstanceMethod(sidebarHelper, snapshot);
-    if (WCDMethodMatches(snapshotMethod, @encode(id), 8, NULL)) {
-        const char *types[] = {@encode(id), @encode(id), @encode(CGRect), @encode(id), @encode(CGFloat), @encode(CGFloat)};
-        BOOL matches = YES;
-        for (unsigned index = 0; index < sizeof(types) / sizeof(types[0]); index++) {
-            char actual[128];
-            method_getArgumentType(snapshotMethod, index + 2, actual, sizeof(actual));
-            if (strcmp(actual, types[index])) matches = NO;
-        }
-        if (matches) {
-            installed += WCDInstallMethod(sidebarHelper, snapshot, (IMP)WCDHookSidebarSnapshot,
-                                          &WCDOriginalSidebarSnapshot, @encode(id), 8, NULL);
-        }
-    }
+    const char *snapshotArgs[] = {@encode(id), @encode(id), @encode(CGRect), @encode(id), @encode(CGFloat), @encode(CGFloat)};
+    installed += WCDInstallMethod(sidebarHelper, snapshot, (IMP)WCDHookSidebarSnapshot,
+                                  &WCDOriginalSidebarSnapshot, @encode(id), 8, snapshotArgs);
     if (WCDOriginalSidebarSnapshot) {
         installed += WCDInstallMethod(NSClassFromString(@"ChatBotPushAnimator"), @selector(animateTransition:),
                                       (IMP)WCDHookSidebarPush, &WCDOriginalSidebarPush,
-                                      @encode(void), 3, @encode(id));
+                                      @encode(void), 3, (const char *[]){@encode(id)});
     }
 
     Class miniTaskUtil = object_getClass(NSClassFromString(@"MiniTaskUIUtil"));
     SEL combine = sel_registerName("combineViewSnapshotImage:withTabBarSnapshot:withAutoGenFakeNavBar:canvasSize:");
-    Method combineMethod = class_getInstanceMethod(miniTaskUtil, combine);
-    if (WCDMethodMatches(combineMethod, @encode(id), 6, NULL)) {
-        const char *types[] = {@encode(id), @encode(id), @encode(BOOL), @encode(CGSize)};
-        BOOL matches = YES;
-        for (unsigned index = 0; index < sizeof(types) / sizeof(types[0]); index++) {
-            char actual[128];
-            method_getArgumentType(combineMethod, index + 2, actual, sizeof(actual));
-            if (strcmp(actual, types[index])) matches = NO;
-        }
-        if (matches) {
-            installed += WCDInstallMethod(miniTaskUtil, combine, (IMP)WCDHookMiniTaskSnapshot,
-                                          &WCDOriginalMiniTaskSnapshot, @encode(id), 6, NULL);
-        }
-    }
+    const char *combineArgs[] = {@encode(id), @encode(id), @encode(BOOL), @encode(CGSize)};
+    installed += WCDInstallMethod(miniTaskUtil, combine, (IMP)WCDHookMiniTaskSnapshot,
+                                  &WCDOriginalMiniTaskSnapshot, @encode(id), 6, combineArgs);
     if (WCDOriginalMiniTaskSnapshot) {
         installed += WCDInstallMethod(NSClassFromString(@"MiniTaskListVCPushAnimiatedTransitioning"),
                                       @selector(animateTransition:), (IMP)WCDHookMiniTaskPush,
-                                      &WCDOriginalMiniTaskPush, @encode(void), 3, @encode(id));
+                                      &WCDOriginalMiniTaskPush, @encode(void), 3, (const char *[]){@encode(id)});
     }
 
     // iOS < 26 fallback glass surfaces
@@ -1679,7 +1826,7 @@ static unsigned WCDInstallLowIOSGlassHooks(void) {
     SEL factorySel = sel_registerName("glassEffectViewWithContentView:style:cornerRadius:tintColor:interactive:");
     installed += WCDInstallMethod(object_getClass(UIView.class), factorySel,
                                   (IMP)WCDHookGlassEffectFactory, &WCDOriginalGlassFactory,
-                                  @encode(id), 7, NULL);
+                                  @encode(id), 7, (const char *[]){@encode(id), @encode(NSUInteger), @encode(CGFloat), @encode(id), @encode(BOOL)});
 
     WCDTabBarClass = NSClassFromString(@"MMTabBar");
     if (WCDTabBarClass) {
@@ -1688,7 +1835,7 @@ static unsigned WCDInstallLowIOSGlassHooks(void) {
                                       @encode(void), 2, NULL);
         installed += WCDInstallMethod(WCDTabBarClass, @selector(setSelectedItem:),
                                       (IMP)WCDHookTabBarSetSelectedItem, &WCDOriginalTabBarSetSelectedItem,
-                                      @encode(void), 3, @encode(id));
+                                      @encode(void), 3, (const char *[]){@encode(id)});
     }
 
     WCDBizGlassViewClass = NSClassFromString(@"BizLiquidGlassBGView");
@@ -1702,7 +1849,7 @@ static unsigned WCDInstallLowIOSGlassHooks(void) {
                                       @encode(void), 2, NULL);
         installed += WCDInstallMethod(WCDBizGlassViewClass, @selector(setFrame:),
                                       (IMP)WCDHookBizGlassSetFrame, &WCDOriginalBizGlassSetFrame,
-                                      @encode(void), 3, @encode(CGRect));
+                                      @encode(void), 3, (const char *[]){@encode(CGRect)});
     }
 
     return installed;
@@ -1717,7 +1864,7 @@ static unsigned WCDInstallLayoutHooks(void) {
                                             @encode(id), 2, NULL);
         installed += WCDInstallMethod(object_getClass(WCDUiUtil), sel_registerName("statusBarHeight:"),
                                       (IMP)WCDStatusHeight, &WCDOriginalStatus,
-                                      @encode(CGFloat), 3, @encode(NSInteger));
+                                      @encode(CGFloat), 3, (const char *[]){@encode(NSInteger)});
     }
     Class base = NSClassFromString(@"MMUIViewController");
     if (base) {
@@ -1756,20 +1903,31 @@ static void WCDInstallAllHooks(void) {
 __attribute__((constructor)) static void WCDStart(void) {
     if (strcmp(getprogname(), "WeChat")) return;
     @autoreleasepool {
-        WCDInstallVisualSwitchHooks();
-        WCDInstallSoftEdgeHooks();
-        WCDInstallLowIOSGlassHooks();
-        WCDInstallLayoutHooks();
+        if (WCDPrefBool(@"enabled", YES)) {
+            (void)WCDConservativeMode();
+            WCDInstallVisualSwitchHooks();
+            WCDInstallSoftEdgeHooks();
+            WCDInstallLowIOSGlassHooks();
+            WCDInstallLayoutHooks();
+        } else {
+            NSLog(@"[WCDuoStyle] disabled by preference");
+        }
 
+        // Settings registration runs even when disabled, so the master
+        // switch can always be turned back on from the plugin collection.
         NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
         for (NSNotificationName name in @[UIApplicationDidFinishLaunchingNotification,
                                           UIApplicationDidBecomeActiveNotification]) {
             [center addObserverForName:name object:nil queue:NSOperationQueue.mainQueue
-                            usingBlock:^(__unused NSNotification *notification) { WCDInstallAllHooks(); }];
+                            usingBlock:^(__unused NSNotification *notification) {
+                                if (WCDPrefBool(@"enabled", YES)) WCDInstallAllHooks();
+                                WCDRegisterSettingsOnce();
+                            }];
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             if (UIApplication.sharedApplication.applicationState != UIApplicationStateInactive) {
-                WCDInstallAllHooks();
+                if (WCDPrefBool(@"enabled", YES)) WCDInstallAllHooks();
+                WCDRegisterSettingsOnce();
             }
         });
     }
